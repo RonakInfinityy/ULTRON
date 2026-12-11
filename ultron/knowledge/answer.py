@@ -35,7 +35,7 @@ Format your reply for Slack: *bold* uses single asterisks, _italics_ uses unders
 # Providers without built-in citations number the passages and report which ones they used.
 NUMBERED_SOURCES = """
 
-The documents are numbered passages like [1], [2]. After your reply, add one final line exactly in this form:
+The documents are numbered passages like [1], [2]. Do not put these numbers in your reply text. After your reply, add one final line exactly in this form:
 SOURCES: <comma-separated numbers of the passages you used>
 If you did not answer from the documents (a witty reply), the final line must be:
 SOURCES: none"""
@@ -118,6 +118,8 @@ def _ask_groq(hits: list[SearchHit], question: str, system: str, client) -> Answ
 
     text = (resp.choices[0].message.content or "").strip()
     text, used = _split_sources(text, len(hits))
+    # Drop any inline passage markers like "([4])" or "[2, 3]" the model added anyway.
+    text = re.sub(r"\s*\(?\[\d+(?:\s*,\s*\d+)*\]\)?", "", text).strip()
     citations = [Citation(hits[i - 1].source, hits[i - 1].title, _snippet(hits[i - 1].text)) for i in used]
     return Answer(text, citations, hits)
 

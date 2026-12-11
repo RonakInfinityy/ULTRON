@@ -122,7 +122,7 @@ def test_groq_answer_with_numbered_sources():
     kb = KnowledgeBase(":memory:")
     kb.add_text("handbook", "Our office dog is named Biscuit.", title="handbook.md")
     captured = {}
-    client = _groq_client("The office dog is *Biscuit*.\nSOURCES: 1, 1, 9", captured)
+    client = _groq_client("The office dog is *Biscuit* ([1]).\nSOURCES: 1, 1, 9", captured)
     ans = ask(kb, "what is the dog called", client=client, provider="groq")
     assert ans.text == "The office dog is *Biscuit*."
     assert [c.title for c in ans.citations] == ["handbook.md"]  # duplicate and out-of-range numbers dropped
@@ -156,3 +156,14 @@ def test_unknown_provider():
 
     with pytest.raises(ValueError):
         ask(KnowledgeBase(":memory:"), "x", provider="nope")
+
+
+def test_markdown_export_is_cleaned(tmp_path):
+    from ultron.knowledge.loaders import load_text
+
+    f = tmp_path / "faq.md"
+    f.write_text("\\## 4. Linked accounts?\n\nOnly \\*\\*one\\*\\* INR account.\n\n\\---\n\n| A | B |\n| --- | --- |\n| x | y |\n<br/><br/>\\# Next")
+    text = load_text(f)
+    assert "## 4. Linked accounts?" in text and "**one**" in text
+    assert "\\" not in text and "<br" not in text and "---" not in text
+    assert "| x | y |" in text

@@ -72,7 +72,7 @@ def test_mention_answers_in_thread_with_sources(env):
                    "text": "<@UBOT> what is the dog called?"})
     assert asked == ["what is the dog called?"]
     (reply,) = client.posts()
-    assert "Biscuit" in reply and "_Sources: handbook.md_" in reply
+    assert "Biscuit" in reply and "_Sources: handbook_" in reply
     post = next(a for m, a in client.calls if m == "chat.postMessage")
     assert post["thread_ts"] == "1.0"
 
@@ -174,3 +174,11 @@ def test_anyone_can_ask_for_topics(env):
     replies = client.posts()
     assert len(replies) == 2 and all("• handbook" in r for r in replies)
     assert asked == []  # answered from the list, no AI call
+
+
+def test_reply_uses_slack_formatting():
+    ans = Answer("## Steps\n• **Identify** the signup\n*Ask **Sourav***",
+                 [Citation("slack:SOP_Sales.md", "SOP_Sales.md", "x")])
+    reply = bot.format_reply(ans)
+    assert "**" not in reply and "*Identify*" in reply and "*Steps*" in reply
+    assert reply.endswith("_Sources: SOP Sales_")

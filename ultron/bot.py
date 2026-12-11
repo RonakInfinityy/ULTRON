@@ -85,7 +85,7 @@ def is_topics_question(text: str) -> bool:
 
 def topics_reply(kb: KnowledgeBase) -> str:
     """The list of documents Ultron can answer from, for anyone who asks."""
-    titles = sorted({Path(d["title"]).stem.replace("_", " ") for d in kb.documents()}, key=str.lower)
+    titles = sorted({doc_name(d["title"]) for d in kb.documents()}, key=str.lower)
     if not titles:
         return "My knowledge base is empty right now :empty_nest: Check back once the SOPs are loaded!"
     shown = titles[:MAX_TOPICS_SHOWN]
@@ -94,11 +94,23 @@ def topics_reply(kb: KnowledgeBase) -> str:
     return f"Here's what I know about ({len(titles)} documents):\n{lines}{more}\n\nAsk me anything from these!"
 
 
+def to_slack_markdown(text: str) -> str:
+    """Slack bold is *x*, not **x**; Slack has no headings."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
+    text = re.sub(r"\*{2,}", "*", text)  # e.g. "***" left over from bold inside italics
+    return re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", text)
+
+
+def doc_name(title: str) -> str:
+    return Path(title).stem.replace("_", " ")
+
+
 def format_reply(ans: Answer) -> str:
+    text = to_slack_markdown(ans.text)
     if not ans.on_topic:
-        return ans.text
-    titles = list(dict.fromkeys(c.title for c in ans.citations))
-    return f"{ans.text}\n\n_Sources: {', '.join(titles)}_"
+        return text
+    names = list(dict.fromkeys(doc_name(c.title) for c in ans.citations))
+    return f"{text}\n\n_Sources: {', '.join(names)}_"
 
 
 def admin_command(kb: KnowledgeBase, text: str) -> str | None:

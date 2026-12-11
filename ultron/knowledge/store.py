@@ -29,8 +29,18 @@ CREATE TABLE IF NOT EXISTS chunks (
     start   INTEGER NOT NULL,
     text    TEXT NOT NULL
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, tokenize = 'porter unicode61');
 """
+# Section headings are indexed in their own column so they can count for more in search.
+FTS_SCHEMA = "CREATE VIRTUAL TABLE chunks_fts USING fts5(section, text, tokenize = 'porter unicode61')"
+INDEX_VERSION = 2  # bump when indexing changes, to rebuild existing search indexes
+SECTION_WEIGHT = 4.0  # a word in the section heading counts 4x a word in the body
+
+_SECTION_LINE = re.compile(r"^\[Section: (.*)\]\n")
+
+
+def _split_section(chunk_text: str) -> tuple[str, str]:
+    m = _SECTION_LINE.match(chunk_text)
+    return (m.group(1), chunk_text[m.end():]) if m else ("", chunk_text)
 
 
 @dataclass
@@ -51,10 +61,18 @@ class AddResult:
     reason: str = ""
 
 
+STOPWORDS = frozenset("""
+a about all an and any are as at be been but by can could did do does doing for from get got had has have
+how i if in into is it its me my of on or our please should so tell than that the their them then there
+these they this to u up us was we what when where which who whom why will with would you your
+""".split())
+
+
 def _fts_query(q: str) -> str:
-    """Turn free text into a safe FTS5 query: OR of quoted terms."""
+    """Turn free text into a safe FTS5 query: OR of quoted terms, ignoring filler words."""
     terms = re.findall(r"\w+", q.lower())
-    return " OR ".join(f'"{t}"' for t in terms)
+    keywords = [t for t in dict.fromkeys(terms) if t not in STOPWORDS]
+    return " OR ".join(f'"{t}"' for t in (keywords or terms))
 
 
 class KnowledgeBase:
@@ -65,6 +83,7 @@ class KnowledgeBase:
         self.conn = sqlite3.connect(str(db_path))
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._ensure_fts()
 
     def close(self) -> None:
         self.conn.close()
@@ -74,6 +93,26 @@ class KnowledgeBase:
 
     def __exit__(self, *exc):
         self.close()
+
+    def _ensure_fts(self) -> None:
+        """Create the search index, rebuilding it if it's from an older layout."""
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(chunks_fts)")]
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if cols == ["section", "text"] and version >= INDEX_VERSION:
+            return
+        with self.conn:
+            self.conn.execute("DROP TABLE IF EXISTS chunks_fts")
+            self.conn.execute(FTS_SCHEMA)
+            for cid, text in self.conn.execute("SELECT id, text FROM chunks").fetchall():
+                self._index_chunk(cid, text)
+            self.conn.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+
+    def _index_chunk(self, chunk_id: int, text: str) -> None:
+        section, body = _split_section(text)
+        # Headings inside the passage (e.g. several short FAQ entries) count as headings too.
+        inner = [re.sub(r"[*_`#]", "", h).strip() for h in re.findall(r"(?m)^#{1,6}\s+(.+)$", body)]
+        section = " > ".join(filter(None, [section, *inner]))
+        self.conn.execute("INSERT INTO chunks_fts (rowid, section, text) VALUES (?, ?, ?)", (chunk_id, section, body))
 
     # ---- ingest -------------------------------------------------------------
 
@@ -99,7 +138,7 @@ class KnowledgeBase:
                     "INSERT INTO chunks (doc_id, idx, start, text) VALUES (?, ?, ?, ?)",
                     (doc_id, i, c.start, c.text),
                 ).lastrowid
-                self.conn.execute("INSERT INTO chunks_fts (rowid, text) VALUES (?, ?)", (cid, c.text))
+                self._index_chunk(cid, c.text)
         return AddResult(source, "updated" if row else "added", len(chunks))
 
     def add_path(self, path: str | Path) -> list[AddResult]:
@@ -159,12 +198,12 @@ class KnowledgeBase:
         if not fts:
             return []
         rows = self.conn.execute(
-            """SELECT c.id, d.source, d.title, c.idx, c.text, bm25(chunks_fts) AS rank
+            """SELECT c.id, d.source, d.title, c.idx, c.text, bm25(chunks_fts, ?, 1.0) AS rank
                FROM chunks_fts
                JOIN chunks c ON c.id = chunks_fts.rowid
                JOIN documents d ON d.id = c.doc_id
                WHERE chunks_fts MATCH ?
                ORDER BY rank LIMIT ?""",
-            (fts, k),
+            (SECTION_WEIGHT, fts, k),
         ).fetchall()
         return [SearchHit(r[0], r[1], r[2], r[3], r[4], -r[5]) for r in rows]

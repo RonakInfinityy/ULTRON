@@ -19,8 +19,20 @@ class UnsupportedFile(Exception):
     pass
 
 
+def clean_markdown(text: str) -> str:
+    """Tidy Markdown exported from Google Docs/Notion: drop escape backslashes,
+    <br/> runs and table divider rows, which only add noise to answers."""
+    text = re.sub(r"\\([\\`*_{}\[\]()#+\-.!>|~])", r"\1", text)
+    text = re.sub(r"(?i)(<br\s*/?>\s*)+", "\n", text)
+    text = re.sub(r"(?m)^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*$\n?", "", text)
+    text = re.sub(r"(?m)^\s*-{3,}\s*$", "", text)  # horizontal rules
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
 def load_text(path: Path) -> str:
     ext = path.suffix.lower()
+    if ext in {".md", ".markdown"}:
+        return clean_markdown(path.read_text(encoding="utf-8", errors="replace"))
     if ext in TEXT_EXTS:
         return path.read_text(encoding="utf-8", errors="replace")
     if ext in HTML_EXTS:
