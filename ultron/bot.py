@@ -1,0 +1,234 @@
+"""Ultron on Slack.
+
+- Anyone in the workspace: @mention Ultron in a channel, or DM it, to ask a question.
+  Answers come only from the knowledge base; anything else gets a witty reply.
+- Admins only (ULTRON_ADMIN_IDS): DM Ultron a file to add it to the knowledge base,
+  or send `docs` / `remove <file name>` to manage it.
+
+Runs in Socket Mode, so it needs no public URL. Required environment variables:
+  SLACK_BOT_TOKEN    xoxb-...  (OAuth & Permissions → Bot User OAuth Token)
+  SLACK_APP_TOKEN    xapp-...  (Basic Information → App-Level Token with connections:write)
+  GROQ_API_KEY       Groq API key (default AI provider; or set ULTRON_LLM=anthropic + ANTHROPIC_API_KEY)
+  ULTRON_ADMIN_IDS   comma-separated Slack user IDs allowed to feed the knowledge base
+Optional:
+  ULTRON_KB          path to the knowledge base file (default ~/.ultron/knowledge.db)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import tempfile
+import urllib.request
+from pathlib import Path
+
+from .knowledge import KnowledgeBase, ask
+from .knowledge.answer import Answer, LLMBusy, provider_name
+from .knowledge.loaders import SUPPORTED_EXTS, UnsupportedFile, load_text
+from .knowledge.store import DEFAULT_DB
+
+log = logging.getLogger("ultron.bot")
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+THINKING_EMOJI = "hourglass_flowing_sand"
+
+HELP_USER = (
+    "Hi, I'm *Ultron* :robot_face: Ask me anything about what's in my knowledge base.\n"
+    "• In a channel: mention me, e.g. `@Ultron what's our leave policy?`\n"
+    "• Or just DM me your question."
+)
+HELP_ADMIN = HELP_USER + (
+    "\n\n*Admin*\n"
+    "• DM me a file (PDF, Markdown, text, HTML, CSV…) to add it. Sending a file with the same name replaces it.\n"
+    "• `docs`: list what I know\n"
+    "• `remove <file name>`: forget a document"
+)
+
+
+# ---- pure helpers (unit-tested) ---------------------------------------------
+
+
+def admin_ids() -> set[str]:
+    return {u.strip() for u in os.environ.get("ULTRON_ADMIN_IDS", "").split(",") if u.strip()}
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("ULTRON_KB", DEFAULT_DB)).expanduser()
+
+
+def strip_mentions(text: str) -> str:
+    return re.sub(r"<@[A-Z0-9]+>", "", text or "").strip()
+
+
+def format_reply(ans: Answer) -> str:
+    if not ans.on_topic:
+        return ans.text
+    titles = list(dict.fromkeys(c.title for c in ans.citations))
+    return f"{ans.text}\n\n_Sources: {', '.join(titles)}_"
+
+
+def admin_command(kb: KnowledgeBase, text: str) -> str | None:
+    """Handle an admin DM command. Returns the reply, or None if `text` isn't a command."""
+    cmd = text.strip()
+    low = cmd.lower()
+    if low in {"help", "/help"}:
+        return HELP_ADMIN
+    if low in {"docs", "list", "documents"}:
+        docs = kb.documents()
+        if not docs:
+            return "My knowledge base is empty. DM me a file to add one."
+        lines = [f"• {d['title']} ({d['chunks']} parts)" for d in docs]
+        return f"*{len(docs)} documents:*\n" + "\n".join(lines)
+    m = re.match(r"(?i)^(remove|delete|forget)\s+(.+)$", cmd)
+    if m:
+        name = m.group(2).strip().strip("`")
+        if kb.remove(f"slack:{name}") or kb.remove(name):
+            return f"Removed *{name}*."
+        return f"I don't have a document called *{name}*. Send `docs` to see the list."
+    return None
+
+
+def ingest_file(kb: KnowledgeBase, name: str, data: bytes) -> str:
+    """Add an uploaded file to the knowledge base. Returns a reply for the admin."""
+    suffix = Path(name).suffix.lower()
+    if suffix not in SUPPORTED_EXTS:
+        return f"I can't read *{name}* ({suffix or 'no extension'}). Try PDF, Markdown, text, HTML or CSV."
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / Path(name).name
+        path.write_bytes(data)
+        try:
+            text = load_text(path)
+        except (UnsupportedFile, OSError, ValueError) as e:
+            return f"Couldn't read *{name}*: {e}"
+    res = kb.add_text(f"slack:{name}", text, title=name)
+    if res.status == "skipped":
+        return f"*{name}* has no readable text (a scanned PDF needs OCR first)."
+    if res.status == "unchanged":
+        return f"I already have *{name}* and it hasn't changed."
+    verb = "Updated" if res.status == "updated" else "Added"
+    return f"{verb} *{name}* ({res.chunks} parts). Ask away!"
+
+
+# ---- Slack app ---------------------------------------------------------------
+
+
+def build_app(**app_kwargs):
+    from slack_bolt import App
+
+    if "authorize" not in app_kwargs:
+        app_kwargs.setdefault("token", os.environ.get("SLACK_BOT_TOKEN"))
+    app = App(**app_kwargs)
+
+    def answer(client, channel: str, ts: str, thread_ts: str, question: str) -> None:
+        try:
+            client.reactions_add(channel=channel, timestamp=ts, name=THINKING_EMOJI)
+        except Exception:
+            pass
+        try:
+            with KnowledgeBase(db_path()) as kb:
+                reply = format_reply(ask(kb, question, slack=True))
+        except LLMBusy:
+            log.warning("AI provider rate limit hit")
+            reply = "I'm fielding a lot of questions right now :sweat_smile: Give me a minute and ask again."
+        except Exception:
+            log.exception("answer failed")
+            reply = "My circuits hiccuped :zap: Please try again in a moment."
+        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=reply)
+        try:
+            client.reactions_remove(channel=channel, timestamp=ts, name=THINKING_EMOJI)
+        except Exception:
+            pass
+
+    @app.event("app_mention")
+    def on_mention(event, client):
+        question = strip_mentions(event.get("text", ""))
+        thread_ts = event.get("thread_ts") or event["ts"]
+        if not question or question.lower() in {"help", "hi", "hello"}:
+            client.chat_postMessage(channel=event["channel"], thread_ts=thread_ts, text=HELP_USER)
+            return
+        answer(client, event["channel"], event["ts"], thread_ts, question)
+
+    @app.event("message")
+    def on_message(event, client, say):
+        # Only direct messages from people; channel messages arrive via app_mention.
+        if event.get("channel_type") != "im" or event.get("bot_id"):
+            return
+        if event.get("subtype") not in (None, "file_share"):
+            return
+        user = event.get("user")
+        is_admin = user in admin_ids()
+        text = strip_mentions(event.get("text", ""))
+
+        files = event.get("files") or []
+        if files:
+            if not is_admin:
+                say("Only Ultron's admins can add documents. Ask them to add it for you!")
+                return
+            with KnowledgeBase(db_path()) as kb:
+                for f in files:
+                    say(_ingest_slack_file(kb, f))
+            return
+
+        if not text:
+            return
+        if is_admin:
+            with KnowledgeBase(db_path()) as kb:
+                reply = admin_command(kb, text)
+            if reply:
+                say(reply)
+                return
+        elif text.lower() in {"help", "/help", "hi", "hello"}:
+            say(HELP_USER)
+            return
+        answer(client, event["channel"], event["ts"], event.get("thread_ts"), text)
+
+    return app
+
+
+def _ingest_slack_file(kb: KnowledgeBase, f: dict) -> str:
+    name = f.get("name") or "upload"
+    if f.get("size", 0) > MAX_FILE_BYTES:
+        return f"*{name}* is too big (max {MAX_FILE_BYTES // (1024 * 1024)} MB)."
+    url = f.get("url_private_download")
+    if not url:
+        return f"Couldn't download *{name}*."
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['SLACK_BOT_TOKEN']}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read(MAX_FILE_BYTES + 1)
+    except OSError as e:
+        log.exception("download failed")
+        return f"Couldn't download *{name}*: {e}"
+    if len(data) > MAX_FILE_BYTES:
+        return f"*{name}* is too big (max {MAX_FILE_BYTES // (1024 * 1024)} MB)."
+    return ingest_file(kb, name, data)
+
+
+def main() -> None:
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    llm = provider_name()
+    llm_key = {"groq": "GROQ_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "claude": "ANTHROPIC_API_KEY"}.get(llm)
+    if llm_key is None:
+        raise SystemExit(f"Unknown ULTRON_LLM={llm!r}: use 'groq' or 'anthropic'")
+    missing = [v for v in ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", llm_key) if not os.environ.get(v)]
+    if missing:
+        raise SystemExit(f"Missing environment variables: {', '.join(missing)} (see .env.example)")
+    if not admin_ids():
+        log.warning("ULTRON_ADMIN_IDS is empty: nobody can add documents from Slack")
+
+    from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+    log.info("Ultron starting; AI provider %s; knowledge base at %s", llm, db_path())
+    SocketModeHandler(build_app(), os.environ["SLACK_APP_TOKEN"]).start()
+
+
+if __name__ == "__main__":
+    main()

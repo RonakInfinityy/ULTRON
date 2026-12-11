@@ -1,0 +1,126 @@
+import json
+
+import pytest
+from slack_sdk import WebClient
+from slack_sdk.web import SlackResponse
+from slack_bolt.authorization import AuthorizeResult
+from slack_bolt.request import BoltRequest
+
+from ultron import bot
+from ultron.knowledge import KnowledgeBase
+from ultron.knowledge.answer import Answer, Citation
+
+
+class Recorder:
+    """Captures every Slack Web API call instead of sending it."""
+
+    def __init__(self):
+        self.calls = []
+
+    def posts(self):
+        return [args["text"] for m, args in self.calls if m == "chat.postMessage"]
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("ULTRON_KB", str(tmp_path / "kb.db"))
+    monkeypatch.setenv("ULTRON_ADMIN_IDS", "UADMIN")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        kb.add_text("slack:handbook.md", "Our office dog is named Biscuit.", title="handbook.md")
+    asked = []
+
+    def fake_ask(kb, question, slack=False, **kw):
+        asked.append(question)
+        if "dog" in question:
+            return Answer("The dog is *Biscuit*.", [Citation("slack:handbook.md", "handbook.md", "Biscuit")])
+        return Answer("I'm a knowledge bot, not a weather bot :sun_small_cloud:")
+
+    monkeypatch.setattr(bot, "ask", fake_ask)
+    client = Recorder()
+
+    def api_call(self, api_method, *, http_verb="POST", files=None, data=None, params=None, json=None,
+                 headers=None, auth=None):
+        client.calls.append((api_method, json or data or params or {}))
+        return SlackResponse(client=self, http_verb=http_verb, api_url=api_method, req_args={},
+                             data={"ok": True}, headers={}, status_code=200)
+
+    monkeypatch.setattr(WebClient, "api_call", api_call)
+    app = bot.build_app(
+        client=WebClient(token="xoxb-test"),
+        request_verification_enabled=False,
+        authorize=lambda **kw: AuthorizeResult(enterprise_id=None, team_id="T1", bot_token="xoxb-test",
+                                               bot_id="B1", bot_user_id="UBOT"),
+    )
+    return app, client, asked
+
+
+def dispatch(app, event):
+    body = {"type": "event_callback", "team_id": "T1", "api_app_id": "A1", "event_id": "Ev1",
+            "event": event, "authorizations": [{"user_id": "UBOT", "is_bot": True}]}
+    app.dispatch(BoltRequest(body=json.dumps(body), mode="socket_mode"))
+    # Listeners run in a thread pool; wait for them.
+    app.listener_runner.listener_executor.shutdown(wait=True)
+
+
+def test_mention_answers_in_thread_with_sources(env):
+    app, client, asked = env
+    dispatch(app, {"type": "app_mention", "user": "U1", "channel": "C1", "ts": "1.0",
+                   "text": "<@UBOT> what is the dog called?"})
+    assert asked == ["what is the dog called?"]
+    (reply,) = client.posts()
+    assert "Biscuit" in reply and "_Sources: handbook.md_" in reply
+    post = next(a for m, a in client.calls if m == "chat.postMessage")
+    assert post["thread_ts"] == "1.0"
+
+
+def test_off_topic_dm_gets_witty_reply_without_sources(env):
+    app, client, _ = env
+    dispatch(app, {"type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "2.0",
+                   "text": "will it rain?"})
+    (reply,) = client.posts()
+    assert "weather bot" in reply and "Sources" not in reply
+
+
+def test_non_admin_cannot_upload(env):
+    app, client, _ = env
+    dispatch(app, {"type": "message", "subtype": "file_share", "channel_type": "im", "user": "U1",
+                   "channel": "D1", "ts": "3.0", "text": "",
+                   "files": [{"name": "x.md", "url_private_download": "https://files.slack.com/x"}]})
+    assert "Only Ultron's admins" in client.posts()[0]
+
+
+def test_admin_commands(env, tmp_path):
+    app, client, asked = env
+    dispatch(app, {"type": "message", "channel_type": "im", "user": "UADMIN", "channel": "D1", "ts": "4.0", "text": "docs"})
+    assert "handbook.md" in client.posts()[-1]
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        assert bot.admin_command(kb, "remove handbook.md") == "Removed *handbook.md*."
+        assert "don't have" in bot.admin_command(kb, "remove handbook.md")
+        assert bot.admin_command(kb, "what's the dog called?") is None
+    assert asked == []
+
+
+def test_ingest_file(tmp_path):
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        assert bot.ingest_file(kb, "faq.md", b"# FAQ\n\nLunch is at 1pm.").startswith("Added *faq.md*")
+        assert "hasn't changed" in bot.ingest_file(kb, "faq.md", b"# FAQ\n\nLunch is at 1pm.")
+        assert bot.ingest_file(kb, "faq.md", b"Lunch is at 2pm.").startswith("Updated")
+        assert "can't read" in bot.ingest_file(kb, "photo.png", b"\x89PNG")
+        assert "2pm" in kb.search("lunch")[0].text
+
+
+def test_strip_mentions():
+    assert bot.strip_mentions("<@U123ABC>  hello <@U9>") == "hello"
+
+
+def test_rate_limit_gets_friendly_reply(env, monkeypatch):
+    app, client, _ = env
+
+    def busy(*a, **kw):
+        raise bot.LLMBusy("429")
+
+    monkeypatch.setattr(bot, "ask", busy)
+    dispatch(app, {"type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "5.0",
+                   "text": "how do I raise an invoice?"})
+    assert "Give me a minute" in client.posts()[-1]

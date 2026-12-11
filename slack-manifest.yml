@@ -1,0 +1,33 @@
+# Paste this at https://api.slack.com/apps → Create New App → From a manifest
+display_information:
+  name: Ultron
+  description: Answers questions from Infinity's knowledge base
+  background_color: "#1d1d1f"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Ultron
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read   # see @Ultron mentions in channels
+      - chat:write          # reply
+      - im:history          # read DMs sent to Ultron
+      - im:read
+      - im:write
+      - files:read          # download documents admins DM to it
+      - reactions:write     # ⏳ while thinking
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.im
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
