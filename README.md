@@ -4,7 +4,8 @@ A Slack bot for the team at Infinity. It answers questions **only from its knowl
 
 - **Everyone:** mention `@Ultron` in a channel (it replies in a thread), or DM it.
 - **Admins only:** DM Ultron a file to add it (same name replaces it), `docs` to list what it knows, `remove <file name>` to delete one.
-- **Storage:** one SQLite file with full-text search. No other database or service needed.
+- **Storage:** one SQLite file. No other database or service needed.
+- **Search:** hybrid. Keyword search (section headings count extra) plus meaning-based search from a small local model (`minishlab/potion-base-8M`, ~30 MB, downloaded once). Nothing leaves the machine for search. Set `ULTRON_SEMANTIC=off` for keyword-only.
 - **Answers:** an AI model reads the best-matching passages and answers from them. Default: **Groq's free tier** (`openai/gpt-oss-120b`). Set `ULTRON_LLM=anthropic` to use Claude instead.
 
 ## Setup
@@ -59,7 +60,8 @@ Both use the same file (`~/.ultron/knowledge.db`, or `ULTRON_KB`).
 |---|---|
 | `ultron/bot.py` | The Slack bot: mentions, DMs, admin uploads and commands |
 | `ultron/knowledge/answer.py` | AI (Groq or Claude) answers from retrieved passages; witty reply when off-topic |
-| `ultron/knowledge/store.py` | Knowledge base: add / update / remove / list / search |
+| `ultron/knowledge/store.py` | Knowledge base: add / update / remove / list / hybrid search |
+| `ultron/knowledge/embeddings.py` | Local meaning-based search model (model2vec) |
 | `ultron/knowledge/chunker.py` | Splits documents into overlapping passages |
 | `ultron/knowledge/loaders.py` | Reads files as plain text |
 | `ultron/knowledge/cli.py` | `ultron-kb` command for testing and bulk loading |

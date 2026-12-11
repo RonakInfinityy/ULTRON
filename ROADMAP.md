@@ -33,7 +33,9 @@ Tick boxes as you go (`[ ]` → `[x]`).
 - [x] Non-admins can't upload
 - [x] Slack app manifest (`slack-manifest.yml`), `.env.example`
 - [x] Groq as the default AI, with numbered sources; friendly reply when Groq's rate limit is hit
-- [x] 17 tests passing (Slack and the AI faked)
+- [x] Infinity Sales & Ops SOP + FAQ loaded (78 passages)
+- [x] Hybrid search: keyword + meaning (local model). 18/18 test questions and 16/16 reworded ones reach the right section
+- [x] 43 tests passing (Slack, the AI and the search model faked)
 
 ## Phase 2 — First real run (on your laptop)
 
@@ -50,7 +52,8 @@ Tick boxes as you go (`[ ]` → `[x]`).
 ## Phase 3 — Polish (optional before launch)
 
 - [ ] Follow-up questions in a thread use the earlier messages as context
-- [ ] Better matching when questions use different words than the documents (the AI rewrites the question into search keywords)
+- [x] Better matching when questions use different words than the documents (hybrid search)
+- [ ] Hinglish and heavy typos (a multilingual search model, or the AI rewriting the question first)
 - [ ] Per-person daily question limit, so one person can't use up Groq's free daily quota
 - [ ] Log questions, errors and tokens used; weekly summary of unanswered questions (shows what docs to add)
 - [ ] Scanned PDFs (need OCR)

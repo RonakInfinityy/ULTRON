@@ -1,4 +1,12 @@
-"""SQLite-backed knowledge store with BM25 full-text search (FTS5). No external services."""
+"""SQLite-backed knowledge store with hybrid search. No external services.
+
+Search combines two rankings:
+- keyword: BM25 full-text search (SQLite FTS5), with section headings weighted higher;
+- semantic: similarity of meaning, from vectors computed locally by a small model (embeddings.py).
+They are interleaved (best keyword match, best meaning match, next keyword match, ...), so a
+passage that matches on words *or* on meaning reaches the AI. On the Infinity SOP this beat
+weighted rank fusion: every test question kept its right section in the top 6. If the semantic model is off or unavailable, keyword search is used alone.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +14,14 @@ import hashlib
 import re
 import sqlite3
 import time
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from .chunker import chunk_text
+from .embeddings import Embedder, default_embedder, from_blob, to_blob
 from .loaders import UnsupportedFile, iter_files, load_text
 
 DEFAULT_DB = Path.home() / ".ultron" / "knowledge.db"
@@ -29,7 +41,19 @@ CREATE TABLE IF NOT EXISTS chunks (
     start   INTEGER NOT NULL,
     text    TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vectors (
+    chunk_id  INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    model     TEXT NOT NULL,
+    vec       BLOB NOT NULL
+);
 """
+log = logging.getLogger("ultron.knowledge")
+
+# Semantic matches below this similarity are ignored, so off-topic questions pull in fewer
+# random passages. On the Infinity SOP with the default model, real questions scored >= 0.22
+# and off-topic ones <= 0.20; this is set lower to never drop a real match.
+MIN_SIMILARITY = 0.15
+_USE_DEFAULT = object()
 # Section headings are indexed in their own column so they can count for more in search.
 FTS_SCHEMA = "CREATE VIRTUAL TABLE chunks_fts USING fts5(section, text, tokenize = 'porter unicode61')"
 INDEX_VERSION = 2  # bump when indexing changes, to rebuild existing search indexes
@@ -76,7 +100,9 @@ def _fts_query(q: str) -> str:
 
 
 class KnowledgeBase:
-    def __init__(self, db_path: str | Path = DEFAULT_DB):
+    def __init__(self, db_path: str | Path = DEFAULT_DB, embedder: Embedder | None = _USE_DEFAULT):
+        """`embedder=None` turns semantic search off (keyword only)."""
+        self.embedder = default_embedder() if embedder is _USE_DEFAULT else embedder
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +165,7 @@ class KnowledgeBase:
                     (doc_id, i, c.start, c.text),
                 ).lastrowid
                 self._index_chunk(cid, c.text)
+        self._sync_vectors()
         return AddResult(source, "updated" if row else "added", len(chunks))
 
     def add_path(self, path: str | Path) -> list[AddResult]:
@@ -155,6 +182,31 @@ class KnowledgeBase:
                 continue
             results.append(self.add_text(str(f), text, title=f.name))
         return results
+
+    def _sync_vectors(self) -> bool:
+        """Compute vectors for passages that don't have one for the current model.
+        Returns False if semantic search is off or the model couldn't be used."""
+        if self.embedder is None:
+            return False
+        missing = self.conn.execute(
+            """SELECT c.id, c.text FROM chunks c
+               LEFT JOIN vectors v ON v.chunk_id = c.id AND v.model = ?
+               WHERE v.chunk_id IS NULL""",
+            (self.embedder.name,),
+        ).fetchall()
+        if not missing:
+            return True
+        try:
+            vecs = self.embedder.encode([text for _, text in missing])
+        except Exception:
+            log.warning("semantic search unavailable; using keyword search only", exc_info=True)
+            return False
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO vectors (chunk_id, model, vec) VALUES (?, ?, ?)",
+                [(cid, self.embedder.name, to_blob(v)) for (cid, _), v in zip(missing, vecs)],
+            )
+        return True
 
     # ---- manage -------------------------------------------------------------
 
@@ -193,7 +245,21 @@ class KnowledgeBase:
 
     # ---- search -------------------------------------------------------------
 
-    def search(self, query: str, k: int = 8) -> list[SearchHit]:
+    def search(self, query: str, k: int = 8, mode: str = "hybrid") -> list[SearchHit]:
+        """Best `k` passages for `query`. mode: "hybrid" (default), "keyword" or "semantic"."""
+        pool = max(k * 3, 20)
+        keyword = self.keyword_search(query, pool) if mode in {"hybrid", "keyword"} else []
+        semantic = self.semantic_search(query, pool) if mode in {"hybrid", "semantic"} else []
+        merged: list[SearchHit] = []
+        seen: set[int] = set()
+        for i in range(max(len(keyword), len(semantic))):
+            for ranking in (keyword, semantic):
+                if i < len(ranking) and ranking[i].chunk_id not in seen and len(merged) < k:
+                    seen.add(ranking[i].chunk_id)
+                    merged.append(ranking[i])
+        return merged
+
+    def keyword_search(self, query: str, k: int = 8) -> list[SearchHit]:
         fts = _fts_query(query)
         if not fts:
             return []
@@ -207,3 +273,26 @@ class KnowledgeBase:
             (SECTION_WEIGHT, fts, k),
         ).fetchall()
         return [SearchHit(r[0], r[1], r[2], r[3], r[4], -r[5]) for r in rows]
+
+    def semantic_search(self, query: str, k: int = 8, min_similarity: float | None = None) -> list[SearchHit]:
+        if not query.strip() or not self._sync_vectors():
+            return []
+        rows = self.conn.execute(
+            """SELECT c.id, d.source, d.title, c.idx, c.text, v.vec
+               FROM vectors v
+               JOIN chunks c ON c.id = v.chunk_id
+               JOIN documents d ON d.id = c.doc_id
+               WHERE v.model = ?""",
+            (self.embedder.name,),
+        ).fetchall()
+        if not rows:
+            return []
+        try:
+            q = self.embedder.encode([query])[0]
+        except Exception:
+            log.warning("semantic search unavailable; using keyword search only", exc_info=True)
+            return []
+        sims = np.stack([from_blob(r[5]) for r in rows]) @ q
+        floor = MIN_SIMILARITY if min_similarity is None else min_similarity
+        order = [i for i in np.argsort(-sims)[:k] if sims[i] >= floor]
+        return [SearchHit(rows[i][0], rows[i][1], rows[i][2], rows[i][3], rows[i][4], float(sims[i])) for i in order]

@@ -281,6 +281,10 @@ def main() -> None:
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
     log.info("Ultron starting; AI provider %s; knowledge base at %s", llm, db_path())
+    # Load the search model and build any missing passage vectors now, not on the first question.
+    with KnowledgeBase(db_path()) as kb:
+        mode = "hybrid (keyword + meaning)" if kb._sync_vectors() else "keyword only"
+    log.info("search mode: %s", mode)
     SocketModeHandler(build_app(), os.environ["SLACK_APP_TOKEN"]).start()
 
 
