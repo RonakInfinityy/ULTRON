@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from slack_sdk import WebClient
@@ -59,8 +60,10 @@ def dispatch(app, event):
     body = {"type": "event_callback", "team_id": "T1", "api_app_id": "A1", "event_id": "Ev1",
             "event": event, "authorizations": [{"user_id": "UBOT", "is_bot": True}]}
     app.dispatch(BoltRequest(body=json.dumps(body), mode="socket_mode"))
-    # Listeners run in a thread pool; wait for them.
-    app.listener_runner.listener_executor.shutdown(wait=True)
+    # Listeners run in a thread pool; wait for them, then give the app a fresh pool.
+    runner = app.listener_runner
+    runner.listener_executor.shutdown(wait=True)
+    runner.listener_executor = ThreadPoolExecutor()
 
 
 def test_mention_answers_in_thread_with_sources(env):
@@ -124,3 +127,50 @@ def test_rate_limit_gets_friendly_reply(env, monkeypatch):
     dispatch(app, {"type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "5.0",
                    "text": "how do I raise an invoice?"})
     assert "Give me a minute" in client.posts()[-1]
+
+
+@pytest.mark.parametrize("text", [
+    "What all do u have in vault ?>",
+    "what do you know?",
+    "what can I ask",
+    "list your topics",
+    "show me the SOPs",
+    "what's in your knowledge base",
+    "what topics do you cover?",
+    "docs",
+    "Topics?",
+])
+def test_topics_questions_are_recognised(text):
+    assert bot.is_topics_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "how do i take signups ?",
+    "what about kyc?",
+    "what do you know about KYC?",
+    "what do you have on refunds",
+    "what docs do I need for KYC",
+    "hii",
+])
+def test_real_questions_are_not_topics_questions(text):
+    assert not bot.is_topics_question(text)
+
+
+def test_topics_reply_lists_titles(tmp_path):
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        assert "empty" in bot.topics_reply(kb)
+        kb.add_text("slack:KYC_Process.pdf", "KYC steps.", title="KYC_Process.pdf")
+        kb.add_text("slack:signups.md", "Signup steps.", title="signups.md")
+        reply = bot.topics_reply(kb)
+    assert "2 documents" in reply and "• KYC Process" in reply and "• signups" in reply
+
+
+def test_anyone_can_ask_for_topics(env):
+    app, client, asked = env
+    dispatch(app, {"type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "6.0",
+                   "text": "What all do u have in vault ?"})
+    dispatch(app, {"type": "app_mention", "user": "U2", "channel": "C1", "ts": "7.0",
+                   "text": "<@UBOT> what can I ask?"})
+    replies = client.posts()
+    assert len(replies) == 2 and all("• handbook" in r for r in replies)
+    assert asked == []  # answered from the list, no AI call

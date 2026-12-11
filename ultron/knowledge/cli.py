@@ -13,9 +13,9 @@ from .store import DEFAULT_DB, KnowledgeBase
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        from dotenv import load_dotenv
+        from dotenv import find_dotenv, load_dotenv
 
-        load_dotenv()  # pick up GROQ_API_KEY etc. from .env
+        load_dotenv(find_dotenv(usecwd=True))  # pick up GROQ_API_KEY etc. from .env
     except ImportError:
         pass
     p = argparse.ArgumentParser(prog="ultron-kb", description="Ultron knowledge base")

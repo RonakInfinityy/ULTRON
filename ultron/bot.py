@@ -36,7 +36,8 @@ THINKING_EMOJI = "hourglass_flowing_sand"
 HELP_USER = (
     "Hi, I'm *Ultron* :robot_face: Ask me anything about what's in my knowledge base.\n"
     "• In a channel: mention me, e.g. `@Ultron what's our leave policy?`\n"
-    "• Or just DM me your question."
+    "• Or just DM me your question.\n"
+    "• Ask `what do you know?` to see the topics I cover."
 )
 HELP_ADMIN = HELP_USER + (
     "\n\n*Admin*\n"
@@ -59,6 +60,38 @@ def db_path() -> Path:
 
 def strip_mentions(text: str) -> str:
     return re.sub(r"<@[A-Z0-9]+>", "", text or "").strip()
+
+
+_TOPICS_QUESTION = re.compile(
+    r"""(?ix)
+    \bwhat\b.*\b(do|can|did)\s+(you|u|ultron)\s+(have|know|cover|contain)\b
+    | \bwhat\b.*\b(in|inside)\s+(your|ur|the)\s+(vault|knowledge|kb|brain|memory|database|docs?)\b
+    | \bwhat\s+(topics|docs|documents|sops|files)\b
+    | \b(list|show)(\s+me)?(\s+(your|ur|all|the))?\s+(topics|docs|documents|sops|files|knowledge)\b
+    | \bwhat\s+can\s+i\s+ask\b
+    | ^\W*(topics|sops|docs|documents)\W*$
+    """
+)
+# "What do you know about KYC?" is a real question, not a request for the topic list.
+_SPECIFIC_SUBJECT = re.compile(r"(?i)\b(about|regarding|related\s+to|on|for)\s+\w")
+
+MAX_TOPICS_SHOWN = 40
+
+
+def is_topics_question(text: str) -> bool:
+    """True for questions like "what all do you have in your vault?" or "what can I ask?"."""
+    return bool(_TOPICS_QUESTION.search(text)) and not _SPECIFIC_SUBJECT.search(text)
+
+
+def topics_reply(kb: KnowledgeBase) -> str:
+    """The list of documents Ultron can answer from, for anyone who asks."""
+    titles = sorted({Path(d["title"]).stem.replace("_", " ") for d in kb.documents()}, key=str.lower)
+    if not titles:
+        return "My knowledge base is empty right now :empty_nest: Check back once the SOPs are loaded!"
+    shown = titles[:MAX_TOPICS_SHOWN]
+    lines = "\n".join(f"• {t}" for t in shown)
+    more = f"\n…and {len(titles) - len(shown)} more." if len(titles) > len(shown) else ""
+    return f"Here's what I know about ({len(titles)} documents):\n{lines}{more}\n\nAsk me anything from these!"
 
 
 def format_reply(ans: Answer) -> str:
@@ -147,6 +180,11 @@ def build_app(**app_kwargs):
         if not question or question.lower() in {"help", "hi", "hello"}:
             client.chat_postMessage(channel=event["channel"], thread_ts=thread_ts, text=HELP_USER)
             return
+        if is_topics_question(question):
+            with KnowledgeBase(db_path()) as kb:
+                reply = topics_reply(kb)
+            client.chat_postMessage(channel=event["channel"], thread_ts=thread_ts, text=reply)
+            return
         answer(client, event["channel"], event["ts"], thread_ts, question)
 
     @app.event("message")
@@ -181,6 +219,10 @@ def build_app(**app_kwargs):
         elif text.lower() in {"help", "/help", "hi", "hello"}:
             say(HELP_USER)
             return
+        if is_topics_question(text):
+            with KnowledgeBase(db_path()) as kb:
+                say(topics_reply(kb))
+            return
         answer(client, event["channel"], event["ts"], event.get("thread_ts"), text)
 
     return app
@@ -207,9 +249,9 @@ def _ingest_slack_file(kb: KnowledgeBase, f: dict) -> str:
 
 def main() -> None:
     try:
-        from dotenv import load_dotenv
+        from dotenv import find_dotenv, load_dotenv
 
-        load_dotenv()
+        load_dotenv(find_dotenv(usecwd=True))
     except ImportError:
         pass
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
