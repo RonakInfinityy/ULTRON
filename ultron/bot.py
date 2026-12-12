@@ -25,12 +25,13 @@ from pathlib import Path
 
 from .knowledge import KnowledgeBase, ask
 from .knowledge.answer import Answer, LLMBusy, provider_name
-from .knowledge.loaders import SUPPORTED_EXTS, UnsupportedFile, load_text
+from .knowledge.loaders import SUPPORTED_EXTS, load_text
 from .knowledge.store import DEFAULT_DB
 
 log = logging.getLogger("ultron.bot")
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_QUESTION_CHARS = 1500
 THINKING_EMOJI = "hourglass_flowing_sand"
 
 HELP_USER = (
@@ -144,7 +145,8 @@ def ingest_file(kb: KnowledgeBase, name: str, data: bytes) -> str:
         path.write_bytes(data)
         try:
             text = load_text(path)
-        except (UnsupportedFile, OSError, ValueError) as e:
+        except Exception as e:  # pypdf raises many error types for damaged or locked PDFs
+            log.exception("could not read %s", name)
             return f"Couldn't read *{name}*: {e}"
     res = kb.add_text(f"slack:{name}", text, title=name)
     if res.status == "skipped":
@@ -158,6 +160,21 @@ def ingest_file(kb: KnowledgeBase, name: str, data: bytes) -> str:
 # ---- Slack app ---------------------------------------------------------------
 
 
+_members: dict[str, bool] = {}  # user ID -> is a full member; cached until restart
+
+
+def is_member(client, user: str | None) -> bool:
+    """True for full members of our workspace; False for guests and Slack Connect outsiders."""
+    if not user:
+        return False
+    if user not in _members:
+        info = client.users_info(user=user)["user"]
+        home = client.auth_test()["team_id"]
+        guest = any(info.get(k) for k in ("is_restricted", "is_ultra_restricted", "is_stranger"))
+        _members[user] = info.get("team_id") == home and not guest
+    return _members[user]
+
+
 def build_app(**app_kwargs):
     from slack_bolt import App
 
@@ -166,6 +183,12 @@ def build_app(**app_kwargs):
     app = App(**app_kwargs)
 
     def answer(client, channel: str, ts: str, thread_ts: str, question: str) -> None:
+        if len(question) > MAX_QUESTION_CHARS:
+            client.chat_postMessage(
+                channel=channel, thread_ts=thread_ts,
+                text=f"That's a long one! Please shorten it to under {MAX_QUESTION_CHARS:,} characters.",
+            )
+            return
         try:
             client.reactions_add(channel=channel, timestamp=ts, name=THINKING_EMOJI)
         except Exception:
@@ -179,7 +202,10 @@ def build_app(**app_kwargs):
         except Exception:
             log.exception("answer failed")
             reply = "My circuits hiccuped :zap: Please try again in a moment."
-        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=reply)
+        try:
+            client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=reply)
+        except Exception:
+            log.exception("could not post reply")
         try:
             client.reactions_remove(channel=channel, timestamp=ts, name=THINKING_EMOJI)
         except Exception:
@@ -187,6 +213,8 @@ def build_app(**app_kwargs):
 
     @app.event("app_mention")
     def on_mention(event, client):
+        if event.get("bot_id") or not is_member(client, event.get("user")):
+            return
         question = strip_mentions(event.get("text", ""))
         thread_ts = event.get("thread_ts") or event["ts"]
         if not question or question.lower() in {"help", "hi", "hello"}:
@@ -207,6 +235,8 @@ def build_app(**app_kwargs):
         if event.get("subtype") not in (None, "file_share"):
             return
         user = event.get("user")
+        if not is_member(client, user):
+            return
         is_admin = user in admin_ids()
         text = strip_mentions(event.get("text", ""))
 
@@ -217,7 +247,12 @@ def build_app(**app_kwargs):
                 return
             with KnowledgeBase(db_path()) as kb:
                 for f in files:
-                    say(_ingest_slack_file(kb, f))
+                    try:
+                        reply = _ingest_slack_file(kb, f)
+                    except Exception:
+                        log.exception("upload failed")
+                        reply = f"Something went wrong adding *{f.get('name') or 'that file'}*."
+                    say(reply)
             return
 
         if not text:

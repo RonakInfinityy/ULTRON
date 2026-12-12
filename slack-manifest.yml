@@ -21,6 +21,7 @@ oauth_config:
       - im:write
       - files:read          # download documents admins DM to it
       - reactions:write     # ⏳ while thinking
+      - users:read          # check the person is a full member, not a guest
 settings:
   event_subscriptions:
     bot_events:

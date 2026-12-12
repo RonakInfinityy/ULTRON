@@ -151,6 +151,22 @@ def test_groq_missing_sources_line_means_no_sources():
     assert ans.text == "Biscuit." and not ans.citations
 
 
+def test_groq_answer_containing_the_word_resources_is_not_cut():
+    kb = KnowledgeBase(":memory:")
+    kb.add_text("handbook", "Our office dog is named Biscuit.", title="handbook.md")
+    reply = "See Resources: the HR portal, step 2.\nOpen sources: none."
+    ans = ask(kb, "dog", client=_groq_client(reply + "\n**SOURCES:** 1"), provider="groq")
+    assert ans.text == reply
+    assert len(ans.citations) == 1
+
+
+def test_groq_empty_reply_gets_a_fallback():
+    kb = KnowledgeBase(":memory:")
+    for reply in ("", None, "SOURCES: none"):
+        ans = ask(kb, "dog", client=_groq_client(reply), provider="groq")
+        assert "drew a blank" in ans.text and not ans.on_topic
+
+
 def test_unknown_provider():
     import pytest
 

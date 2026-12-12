@@ -42,7 +42,8 @@ SOURCES: <comma-separated numbers of the passages you used>
 If you did not answer from the documents (a witty reply), the final line must be:
 SOURCES: none"""
 
-_SOURCES_LINE = re.compile(r"\n*\s*SOURCES:\s*(.*?)\s*$", re.I | re.S)
+# Only the last line counts: an answer may itself contain words like "Resources:".
+_SOURCES_LINE = re.compile(r"(?:^|\n)[ \t*_]*SOURCES:[ \t*_]*([^\n]*)\s*\Z", re.I)
 
 
 class LLMBusy(Exception):
@@ -122,6 +123,8 @@ def _ask_groq(hits: list[SearchHit], question: str, system: str, client) -> Answ
     text, used = _split_sources(text, len(hits))
     # Drop any inline passage markers like "([4])" or "[2, 3]" the model added anyway.
     text = re.sub(r"\s*\(?\[\d+(?:\s*,\s*\d+)*\]\)?", "", text).strip()
+    if not text:  # e.g. the model spent all its tokens on reasoning; Slack rejects empty messages
+        return Answer("I drew a blank on that one. Try asking it a simpler way?", hits=hits)
     citations = [Citation(hits[i - 1].source, hits[i - 1].title, _snippet(hits[i - 1].text)) for i in used]
     return Answer(text, citations, hits)
 

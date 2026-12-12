@@ -17,6 +17,8 @@ class Recorder:
 
     def __init__(self):
         self.calls = []
+        self.users = {}  # user ID -> extra users.info fields
+        self.fail = set()  # API methods that should raise
 
     def posts(self):
         return [args["text"] for m, args in self.calls if m == "chat.postMessage"]
@@ -38,13 +40,22 @@ def env(tmp_path, monkeypatch):
         return Answer("I'm a knowledge bot, not a weather bot :sun_small_cloud:")
 
     monkeypatch.setattr(bot, "ask", fake_ask)
+    monkeypatch.setattr(bot, "_members", {})
     client = Recorder()
 
     def api_call(self, api_method, *, http_verb="POST", files=None, data=None, params=None, json=None,
                  headers=None, auth=None):
-        client.calls.append((api_method, json or data or params or {}))
+        args = json or data or params or {}
+        client.calls.append((api_method, args))
+        if api_method in client.fail:
+            raise RuntimeError(f"{api_method} failed")
+        reply = {"ok": True}
+        if api_method == "auth.test":
+            reply["team_id"] = "T1"
+        if api_method == "users.info":
+            reply["user"] = {"team_id": "T1", **client.users.get(args["user"], {})}
         return SlackResponse(client=self, http_verb=http_verb, api_url=api_method, req_args={},
-                             data={"ok": True}, headers={}, status_code=200)
+                             data=reply, headers={}, status_code=200)
 
     monkeypatch.setattr(WebClient, "api_call", api_call)
     app = bot.build_app(
@@ -182,3 +193,70 @@ def test_reply_uses_slack_formatting():
     reply = bot.format_reply(ans)
     assert "**" not in reply and "*Identify*" in reply and "*Steps*" in reply
     assert reply.endswith("_Sources: SOP Sales_")
+
+
+MENTION = {"type": "app_mention", "channel": "C1", "ts": "1.0", "text": "<@UBOT> what is the dog called?"}
+DM = {"type": "message", "channel_type": "im", "channel": "D1", "ts": "1.0", "text": "what is the dog called?"}
+
+
+@pytest.mark.parametrize("event", [MENTION, DM])
+@pytest.mark.parametrize("info", [
+    {"is_restricted": True}, {"is_ultra_restricted": True}, {"is_stranger": True}, {"team_id": "TOTHER"},
+])
+def test_guests_and_outsiders_get_nothing(env, event, info):
+    app, client, asked = env
+    client.users["UGUEST"] = info
+    dispatch(app, {**event, "user": "UGUEST"})
+    assert asked == [] and client.posts() == []
+
+
+def test_other_bots_are_ignored(env):
+    app, client, asked = env
+    dispatch(app, {**MENTION, "user": "U1", "bot_id": "B2"})
+    assert asked == [] and client.posts() == []
+
+
+def test_too_long_question_is_not_sent_to_the_ai(env):
+    app, client, asked = env
+    dispatch(app, {**DM, "user": "U1", "text": "dog " * 1000})
+    assert asked == []
+    assert "shorten it" in client.posts()[0]
+
+
+def test_thinking_emoji_removed_even_if_reply_fails(env):
+    app, client, _ = env
+    client.fail.add("chat.postMessage")
+    dispatch(app, {**DM, "user": "U1"})
+    assert "reactions.remove" in [m for m, _ in client.calls]
+
+
+def test_damaged_pdf_gets_a_reply(tmp_path):
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        assert "Couldn't read *bad.pdf*" in bot.ingest_file(kb, "bad.pdf", b"not really a pdf")
+
+
+def test_locked_pdf_gets_a_reply(tmp_path):
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    writer.encrypt("secret", algorithm="RC4-128")
+    buf = io.BytesIO()
+    writer.write(buf)
+    with KnowledgeBase(tmp_path / "kb.db") as kb:
+        assert "Couldn't read *locked.pdf*" in bot.ingest_file(kb, "locked.pdf", buf.getvalue())
+
+
+def test_one_failed_upload_does_not_stop_the_rest(env, monkeypatch):
+    app, client, _ = env
+
+    def ingest(kb, f):
+        if f["name"] == "bad.md":
+            raise RuntimeError("boom")
+        return f"Added {f['name']}"
+
+    monkeypatch.setattr(bot, "_ingest_slack_file", ingest)
+    dispatch(app, {**DM, "user": "UADMIN", "text": "", "files": [{"name": "bad.md"}, {"name": "good.md"}]})
+    assert client.posts() == ["Something went wrong adding *bad.md*.", "Added good.md"]
