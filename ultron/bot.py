@@ -17,6 +17,7 @@ Optional:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import tempfile
@@ -63,25 +64,33 @@ def strip_mentions(text: str) -> str:
     return re.sub(r"<@[A-Z0-9]+>", "", text or "").strip()
 
 
+# These must match the *whole* message (after tidying), so a real question that merely contains
+# "list documents" or "what can I ask" goes to the AI instead of getting the topic list.
+_NOUN = r"(?:topics?|sops?|docs?|documents?|files?|knowledge)"
+_YOU_KNOW = r"(?:you|u|ultron)(?: all)? (?:have|know|cover|contain)"
+_IN_KB = r"(?:in|inside)(?: (?:your|ur|the))? (?:vault|knowledge(?: base)?|kb|brain|memory|database|docs?|documents)"
 _TOPICS_QUESTION = re.compile(
-    r"""(?ix)
-    \bwhat\b.*\b(do|can|did)\s+(you|u|ultron)\s+(have|know|cover|contain)\b
-    | \bwhat\b.*\b(in|inside)\s+(your|ur|the)\s+(vault|knowledge|kb|brain|memory|database|docs?)\b
-    | \bwhat\s+(topics|docs|documents|sops|files)\b
-    | \b(list|show)(\s+me)?(\s+(your|ur|all|the))?\s+(topics|docs|documents|sops|files|knowledge)\b
-    | \bwhat\s+can\s+i\s+ask\b
-    | ^\W*(topics|sops|docs|documents)\W*$
-    """
+    "|".join([
+        rf"(?:what|which)(?: all)?(?: {_NOUN})?(?: all)?(?: (?:do|can|did))? {_YOU_KNOW}(?: {_IN_KB}| about)?",
+        rf"what(?: all)? is(?: there)? {_IN_KB}",
+        rf"(?:what|which)(?: all)? {_NOUN}(?: are(?: there| available| {_IN_KB}))?",
+        rf"(?:list|show)(?: me)?(?: all)?(?: (?:your|ur|the))? {_NOUN}(?: {_YOU_KNOW})?(?: {_IN_KB})?",
+        r"what(?: all)? can i ask(?: (?:you|u|ultron))?(?: about)?",
+        r"topics|sops|docs|documents",
+    ])
 )
-# "What do you know about KYC?" is a real question, not a request for the topic list.
-_SPECIFIC_SUBJECT = re.compile(r"(?i)\b(about|regarding|related\s+to|on|for)\s+\w")
+_FILLER_START = re.compile(r"^(?:(?:hi+|hey|hello|ok|so|ultron|please|pls|(?:can|could) (?:you|u)|tell me) )+")
+_FILLER_END = re.compile(r"(?: (?:please|pls|thanks|ultron|right now|now|currently))+$")
 
 MAX_TOPICS_SHOWN = 40
 
 
 def is_topics_question(text: str) -> bool:
     """True for questions like "what all do you have in your vault?" or "what can I ask?"."""
-    return bool(_TOPICS_QUESTION.search(text)) and not _SPECIFIC_SUBJECT.search(text)
+    low = re.sub(r"\bwhat['’]?s\b", "what is", text.lower())
+    low = " ".join(re.sub(r"[^\w\s]", " ", low).split())
+    low = _FILLER_END.sub("", _FILLER_START.sub("", low))
+    return bool(_TOPICS_QUESTION.fullmatch(low))
 
 
 def topics_reply(kb: KnowledgeBase) -> str:
@@ -102,16 +111,45 @@ def to_slack_markdown(text: str) -> str:
     return re.sub(r"(?m)^#{1,6}\s+(.+)$", r"*\1*", text)
 
 
+def remove_dashes(text: str) -> str:
+    """Replace dashes used as punctuation or bullets. Hyphens inside words, codes and links stay."""
+    text = text.replace("\u2011", "-")  # the model likes non-breaking hyphens
+    sp = r"[^\S\n]"  # any space but a line break, including the narrow ones the model uses
+    text = re.sub(rf"(?m)^({sp}*)[-–—]{sp}+", r"\1• ", text)  # bullets
+    text = re.sub(rf"(?<=\d){sp}*–{sp}*(?=\d)", " to ", text)  # ranges: 2–3 days
+    # Ranges typed with a hyphen (8-11 characters), but not dates or reference numbers.
+    text = re.sub(
+        r"(?<![\w./-])([1-9]\d{0,2})-([1-9]\d{0,2})(?![\w/-])",
+        lambda m: f"{m[1]} to {m[2]}" if int(m[1]) < int(m[2]) else m[0],
+        text,
+    )
+    return re.sub(rf"{sp}*[–—]{sp}*|{sp}+--?{sp}+", ", ", text)
+
+
 def doc_name(title: str) -> str:
-    return Path(title).stem.replace("_", " ")
+    """A document's name as shown to people: no extension, underscores or dashes."""
+    return re.sub(r"\s+[-–—]\s+", " ", Path(title).stem.replace("_", " "))
 
 
 def format_reply(ans: Answer) -> str:
-    text = to_slack_markdown(ans.text)
+    text = remove_dashes(to_slack_markdown(ans.text))
     if not ans.on_topic:
         return text
     names = list(dict.fromkeys(doc_name(c.title) for c in ans.citations))
     return f"{text}\n\n_Sources: {', '.join(names)}_"
+
+
+def busy_reply(e: LLMBusy) -> str:
+    """Tell people whether to wait a minute or come back much later."""
+    if not e.daily:
+        return "I'm fielding a lot of questions right now :sweat_smile: Give me a minute and ask again."
+    if e.retry_after is None:
+        when = "later today or tomorrow"
+    elif e.retry_after < 90 * 60:
+        when = f"in about {max(1, math.ceil(e.retry_after / 60))} min"
+    else:
+        when = f"in about {math.ceil(e.retry_after / 3600)} hours"
+    return f"I've hit my daily AI limit :zzz: Please try again {when}."
 
 
 def admin_command(kb: KnowledgeBase, text: str) -> str | None:
@@ -196,9 +234,9 @@ def build_app(**app_kwargs):
         try:
             with KnowledgeBase(db_path()) as kb:
                 reply = format_reply(ask(kb, question, slack=True))
-        except LLMBusy:
-            log.warning("AI provider rate limit hit")
-            reply = "I'm fielding a lot of questions right now :sweat_smile: Give me a minute and ask again."
+        except LLMBusy as e:
+            log.warning("AI provider rate limit hit (daily=%s, retry after %s s): %s", e.daily, e.retry_after, e)
+            reply = busy_reply(e)
         except Exception:
             log.exception("answer failed")
             reply = "My circuits hiccuped :zap: Please try again in a moment."

@@ -150,6 +150,11 @@ def test_rate_limit_gets_friendly_reply(env, monkeypatch):
     "what topics do you cover?",
     "docs",
     "Topics?",
+    "Hey Ultron, what’s in your docs?",
+    "can you tell me what topics you cover please",
+    "Which documents do you have?",
+    "show me all the files you have",
+    "what can I ask you about?",
 ])
 def test_topics_questions_are_recognised(text):
     assert bot.is_topics_question(text)
@@ -162,9 +167,25 @@ def test_topics_questions_are_recognised(text):
     "what do you have on refunds",
     "what docs do I need for KYC",
     "hii",
+    "What can I ask HR when I resign?",
+    "List documents required to open an account",
+    "show me the files needed to onboard a merchant",
+    "what documents do you have to collect from a trust?",
+    "what files are needed to close an account",
+    "what is in the documents section of the Xflow form?",
 ])
 def test_real_questions_are_not_topics_questions(text):
     assert not bot.is_topics_question(text)
+
+
+@pytest.mark.parametrize("error, expected", [
+    (bot.LLMBusy("429", 20), "Give me a minute"),
+    (bot.LLMBusy("429", 610, daily=True), "daily AI limit :zzz: Please try again in about 11 min."),
+    (bot.LLMBusy("429", 3 * 3600, daily=True), "in about 3 hours"),
+    (bot.LLMBusy("429", None, daily=True), "later today or tomorrow"),
+])
+def test_busy_reply_says_how_long_to_wait(error, expected):
+    assert expected in bot.busy_reply(error)
 
 
 def test_topics_reply_lists_titles(tmp_path):
@@ -185,6 +206,26 @@ def test_anyone_can_ask_for_topics(env):
     replies = client.posts()
     assert len(replies) == 2 and all("• handbook" in r for r in replies)
     assert asked == []  # answered from the list, no AI call
+
+
+@pytest.mark.parametrize("before, after", [
+    ("Not in my playbook—ask me about KYC", "Not in my playbook, ask me about KYC"),
+    ("Fee is 0.5% – flat - always", "Fee is 0.5%, flat, always"),
+    ("Steps:\n- Open the form\n  - Submit", "Steps:\n• Open the form\n  • Submit"),
+    ("Takes 2–3 days", "Takes 2 to 3 days"),
+    ("An 8-11 character code, 24\u201148 hours", "An 8 to 11 character code, 24 to 48 hours"),
+    ("Run the request\u202f—\u202fdo not alter it", "Run the request, do not alter it"),
+    ("Dated 2024-01-05, ref 12-34-56, 021-000", "Dated 2024-01-05, ref 12-34-56, 021-000"),
+    ("Multi\u2011currency, INV-2024-01, https://a.co/x-y, *-5*", "Multi-currency, INV-2024-01, https://a.co/x-y, *-5*"),
+])
+def test_dashes_are_removed_but_hyphens_stay(before, after):
+    assert bot.format_reply(Answer(before)) == after
+
+
+def test_source_names_have_no_dashes():
+    title = "Infinity - Sales & Ops SOP and FAQ.md"
+    reply = bot.format_reply(Answer("0.5%", [Citation("s", title, "q")]))
+    assert reply.endswith("_Sources: Infinity Sales & Ops SOP and FAQ_")
 
 
 def test_reply_uses_slack_formatting():

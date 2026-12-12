@@ -95,7 +95,7 @@ def test_off_topic_question_gets_witty_reply_without_sources():
     assert [b["type"] for b in content] == ["text"]
     assert "No documents matched" in content[0]["text"]
     assert captured["output_config"]["effort"] == "low"
-    assert "witty" in captured["system"]
+    assert "Rules for jokes" in captured["system"]
 
 
 def test_refusal_is_reported():
@@ -162,9 +162,56 @@ def test_groq_answer_containing_the_word_resources_is_not_cut():
 
 def test_groq_empty_reply_gets_a_fallback():
     kb = KnowledgeBase(":memory:")
-    for reply in ("", None, "SOURCES: none"):
+    for reply in ("", None):
         ans = ask(kb, "dog", client=_groq_client(reply), provider="groq")
         assert "drew a blank" in ans.text and not ans.on_topic
+
+
+def test_groq_sources_without_a_line_break_or_a_joke():
+    from ultron.knowledge.answer import FALLBACK_JOKES
+
+    kb = KnowledgeBase(":memory:")
+    kb.add_text("handbook", "Our office dog is named Biscuit.", title="handbook.md")
+    for reply, text, cited in [
+        ("No clue. SOURCES: none", "No clue.", 0),
+        ("It's Biscuit. SOURCES: 1", "It's Biscuit.", 1),
+        ("List your sources: 1, 2", "List your sources: 1, 2", 0),
+    ]:
+        ans = ask(kb, "dog", client=_groq_client(reply), provider="groq")
+        assert (ans.text, len(ans.citations)) == (text, cited)
+    assert ask(kb, "dog", client=_groq_client("SOURCES: none"), provider="groq").text in FALLBACK_JOKES
+
+
+def test_groq_rate_limit_tells_daily_from_per_minute():
+    import groq
+    import httpx
+    import pytest
+
+    from ultron.knowledge.answer import LLMBusy
+
+    def busy(message, headers):
+        def handler(request):
+            return httpx.Response(429, headers=headers, json={"error": {"message": message}})
+
+        client = groq.Groq(api_key="test", max_retries=0, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        with pytest.raises(LLMBusy) as e:
+            ask(KnowledgeBase(":memory:"), "hi", client=client, provider="groq")
+        return e.value.daily, e.value.retry_after
+
+    assert busy("Limit reached on tokens per minute (TPM)", {"retry-after": "12"}) == (False, 12)
+    assert busy("Limit reached", {"retry-after": "5400"}) == (True, 5400)
+    assert busy("Limit reached on tokens per day (TPD)", {"retry-after": "45"}) == (True, 45)
+    assert busy("Limit reached", {}) == (False, None)
+
+
+def test_long_answer_without_sources_is_replaced_by_a_joke():
+    from ultron.knowledge.answer import FALLBACK_JOKES
+
+    kb = KnowledgeBase(":memory:")
+    essay = "Paris is the capital of France. " * 20
+    for reply in (essay, essay + "\nSOURCES: none"):
+        ans = ask(kb, "capital of France", client=_groq_client(reply), provider="groq")
+        assert ans.text in FALLBACK_JOKES and not ans.on_topic
 
 
 def test_unknown_provider():
