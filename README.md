@@ -32,7 +32,7 @@ cp .env.example .env
 
 Fill in `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `GROQ_API_KEY` (free at console.groq.com → API Keys) and `ULTRON_ADMIN_IDS` (your member ID; comma-separate several).
 
-**Groq free-tier limits:** about 30 questions a minute and 1,000 a day, but only ~8,000 tokens a minute, which is roughly 2–3 answers a minute across everyone. When the limit is hit, Ultron asks people to try again in a minute. Check current limits at console.groq.com.
+**Groq free-tier limits:** about 30 questions a minute and 1,000 a day, but only ~8,000 tokens a minute and 200,000 a day, which is roughly 2 answers a minute and 45 a day across everyone. When the limit is hit, Ultron asks people to try again in a minute. Check current limits at console.groq.com.
 
 ### 3. Run
 
@@ -53,6 +53,10 @@ ultron-kb ask "What's the leave policy?"   # test an answer without Slack (needs
 ```
 
 Both use the same file (`~/.ultron/knowledge.db`, or `ULTRON_KB`).
+
+## Custom replies
+
+`ultron/custom_replies.json` holds the team's own replies for some off-topic questions, like leave and food. Each topic says when to use it (`when`) and lists its `replies`; Ultron sends one at random, word for word. Changes apply to the next question, no restart needed. If a document answers the question, the document wins.
 
 ## Layout
 

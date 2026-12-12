@@ -214,6 +214,56 @@ def test_long_answer_without_sources_is_replaced_by_a_joke():
         assert ans.text in FALLBACK_JOKES and not ans.on_topic
 
 
+def test_custom_replies():
+    from ultron.knowledge.answer import FALLBACK_JOKES, custom_replies
+
+    custom = custom_replies()
+    assert all(c["when"] and c["replies"] for c in custom.values())
+    kb = KnowledgeBase(":memory:")
+    kb.add_text("handbook", "Our office dog is named Biscuit.", title="handbook.md")
+
+    def reply(text):
+        return ask(kb, "dog", client=_groq_client(text), provider="groq")
+
+    captured = {}
+    ask(kb, "dog", client=_groq_client("x", captured), provider="groq")
+    assert custom["food"]["when"] in captured["messages"][0]["content"]
+    for text in ("TOPIC: leave", "**TOPIC: Leave**\nSOURCES: none", "Ha ha.\nTOPIC: leave\nSOURCES: none"):
+        assert reply(text).text in custom["leave"]["replies"]
+    assert reply("TOPIC: food\nSOURCES: none").text in custom["food"]["replies"]
+    assert reply("TOPIC: salary\nSOURCES: none").text in FALLBACK_JOKES  # no such topic
+    ans = reply("It's Biscuit.\nTOPIC: food\nSOURCES: 1")  # the document's answer wins
+    assert ans.text == "It's Biscuit." and ans.on_topic
+
+
+def test_painful_messages_never_get_a_joke():
+    from ultron.knowledge.answer import KIND_REPLY, custom_replies
+
+    kb = KnowledgeBase(":memory:")
+    kb.add_text("handbook", "For an emergency payout, call the bank.", title="handbook.md")
+
+    def reply(question, text="TOPIC: leave\nSOURCES: none"):
+        return ask(kb, question, client=_groq_client(text), provider="groq").text
+
+    for q in ("my father is in hospital, I need leave", "papa bimar hai, chutti chahiye", "I am sick, need leave",
+              "a colleague is harassing me", "my grandmother passed away"):
+        assert reply(q) == KIND_REPLY
+    assert reply("a colleague is harassing me", "Ha ha.\nSOURCES: none") == KIND_REPLY
+    assert reply("how many sick leaves do I get?") in custom_replies()["leave"]["replies"]
+    # An answer from the documents still gets through.
+    assert reply("emergency payout?", "Call the bank.\nSOURCES: 1") == "Call the bank."
+
+
+def test_closing_mistakes_list_is_dropped_unless_asked_for():
+    kb = KnowledgeBase(":memory:")
+    kb.add_text("sop", "Reactivate the account.", title="sop.md")
+    steps = "1. Reactivate it.\n2. Check the API response."
+    reply = steps + "\n\n*Common mistakes to avoid*, don't verify the API response.\n\u2022 More\nSOURCES: 1"
+    assert ask(kb, "reactivate account", client=_groq_client(reply), provider="groq").text == steps
+    asked = ask(kb, "common mistakes when I reactivate", client=_groq_client(reply), provider="groq").text
+    assert "Common mistakes" in asked
+
+
 def test_unknown_provider():
     import pytest
 

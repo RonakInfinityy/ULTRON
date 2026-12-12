@@ -213,6 +213,8 @@ def test_anyone_can_ask_for_topics(env):
     ("Fee is 0.5% – flat - always", "Fee is 0.5%, flat, always"),
     ("Steps:\n- Open the form\n  - Submit", "Steps:\n• Open the form\n  • Submit"),
     ("Takes 2–3 days", "Takes 2 to 3 days"),
+    ("1. *Ask why* — note it\n• *Verify:* - check", "1. *Ask why:* note it\n• *Verify:* check"),
+    ("It is *flat* — always", "It is *flat*, always"),
     ("An 8-11 character code, 24\u201148 hours", "An 8 to 11 character code, 24 to 48 hours"),
     ("Run the request\u202f—\u202fdo not alter it", "Run the request, do not alter it"),
     ("Dated 2024-01-05, ref 12-34-56, 021-000", "Dated 2024-01-05, ref 12-34-56, 021-000"),
@@ -220,6 +222,14 @@ def test_anyone_can_ask_for_topics(env):
 ])
 def test_dashes_are_removed_but_hyphens_stay(before, after):
     assert bot.format_reply(Answer(before)) == after
+
+
+def test_custom_replies_are_sent_word_for_word():
+    from ultron.knowledge.answer import custom_replies
+
+    for topic in custom_replies().values():
+        for text in topic["replies"]:
+            assert bot.format_reply(Answer(text)) == text
 
 
 def test_source_names_have_no_dashes():

@@ -123,7 +123,9 @@ def remove_dashes(text: str) -> str:
         lambda m: f"{m[1]} to {m[2]}" if int(m[1]) < int(m[2]) else m[0],
         text,
     )
-    return re.sub(rf"{sp}*[–—]{sp}*|{sp}+--?{sp}+", ", ", text)
+    dash = rf"(?:{sp}*[–—]{sp}*|{sp}+--?{sp}+)"
+    text = re.sub(rf"(?m)^({sp}*(?:•|\d+[.)]){sp}+\*[^*\n]+?):?\*{dash}", r"\1:* ", text)  # "1. *Label* — text"
+    return re.sub(dash, ", ", text)
 
 
 def doc_name(title: str) -> str:

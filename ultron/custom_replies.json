@@ -1,0 +1,16 @@
+{
+  "leave": {
+    "when": "the person asks about their own leave, holidays, days off, leave balance or leave policy",
+    "replies": [
+      "Leave chahiye? Sourav Bhaiya se pooch lo. Best of luck, himmat ki daad deni padegi. 🫡",
+      "Sourav Bhaiya ke paas jao, confidence se poocho, aur laptop saath leke jao. Wapas kaam hi karna hai. 💻"
+    ]
+  },
+  "food": {
+    "when": "the person is hungry or wants food, snacks, tea, coffee or drinks at the office, or wants them ordered. Never for questions about the best dish or restaurant in a city, recipes or food trivia",
+    "replies": [
+      "Amrit Bhaiya se bolo, \"Bhaiya, ye order kar do.\" Jawab aayega, \"Healthy hai? Toh karunga.\" 🥗",
+      "Amrit Bhaiya ke paas jao, par pehle soch lo. Chips bologe, makhana milega. 🥲"
+    ]
+  }
+}
