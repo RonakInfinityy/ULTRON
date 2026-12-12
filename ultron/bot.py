@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import re
 import tempfile
 import urllib.request
@@ -37,7 +38,7 @@ THINKING_EMOJI = "hourglass_flowing_sand"
 
 HELP_USER = (
     "Hi, I'm *Ultron* :robot_face: Ask me anything about what's in my knowledge base.\n"
-    "• In a channel: mention me, e.g. `@Ultron what's our leave policy?`\n"
+    "• In a channel: mention me, e.g. `@Ultron what documents does a freelancer need for KYC?`\n"
     "• Or just DM me your question.\n"
     "• Ask `what do you know?` to see the topics I cover."
 )
@@ -81,6 +82,43 @@ _TOPICS_QUESTION = re.compile(
 )
 _FILLER_START = re.compile(r"^(?:(?:hi+|hey|hello|ok|so|ultron|please|pls|(?:can|could) (?:you|u)|tell me) )+")
 _FILLER_END = re.compile(r"(?: (?:please|pls|thanks|ultron|right now|now|currently))+$")
+
+_GREETING = re.compile(
+    r"(?:hi+|he+y+|hello+|helo|hola|yo|namaste|gm|good (?:morning|afternoon|evening))"
+    r"(?: (?:hi+|hello|ultron|there|bro|bhai|bhaiya|buddy|team|all|everyone))*"
+)
+
+
+_ACK = r"(?:o+k+|k+|oka+y+|okie|alright|cool|nice|great|perfect|awesome|got it|understood|done|noted|thik hai|theek hai|accha|acha|thanks?|thank (?:you|u)|thanku|thx|ty|shukriya)"
+_ACKNOWLEDGEMENT = re.compile(
+    rf"{_ACK}(?: (?:{_ACK}|ultron|bro|bhai|bhaiya|buddy|so much|a lot|very much))*"
+)
+ACK_REPLIES = (
+    "Done! Kuch aur poochna ho toh main yahin hoon. 🤖",
+    "Anytime! Kahin atko toh bata dena. 👍",
+    "Badhiya! Agla sawaal jab mann kare. 😄",
+)
+
+
+def _plain(text: str) -> str:
+    """Lowercase words only: no punctuation, emoji or Slack emoji codes like :wave:."""
+    low = re.sub(r":[a-z0-9_+-]+:", " ", text.lower())
+    return " ".join(re.sub(r"[^\w\s]", " ", low).split())
+
+
+def is_greeting(text: str) -> bool:
+    """True when the whole message is just a hello, e.g. "Hii ultron!" or "good morning :wave:"."""
+    return bool(_GREETING.fullmatch(_plain(text)))
+
+
+def small_talk_reply(text: str) -> str | None:
+    """A ready reply to a message that is only a hello, okay or thanks. It costs no AI quota."""
+    if is_greeting(text):
+        return HELP_USER
+    if _ACKNOWLEDGEMENT.fullmatch(_plain(text)):
+        return random.choice(ACK_REPLIES)
+    return None
+
 
 MAX_TOPICS_SHOWN = 40
 
@@ -257,8 +295,11 @@ def build_app(**app_kwargs):
             return
         question = strip_mentions(event.get("text", ""))
         thread_ts = event.get("thread_ts") or event["ts"]
-        if not question or question.lower() in {"help", "hi", "hello"}:
+        if not question or question.lower() == "help":
             client.chat_postMessage(channel=event["channel"], thread_ts=thread_ts, text=HELP_USER)
+            return
+        if reply := small_talk_reply(question):
+            client.chat_postMessage(channel=event["channel"], thread_ts=thread_ts, text=reply)
             return
         if is_topics_question(question):
             with KnowledgeBase(db_path()) as kb:
@@ -297,13 +338,16 @@ def build_app(**app_kwargs):
 
         if not text:
             return
+        if reply := small_talk_reply(text):
+            say(reply)
+            return
         if is_admin:
             with KnowledgeBase(db_path()) as kb:
                 reply = admin_command(kb, text)
             if reply:
                 say(reply)
                 return
-        elif text.lower() in {"help", "/help", "hi", "hello"}:
+        elif text.lower() in {"help", "/help"}:
             say(HELP_USER)
             return
         if is_topics_question(text):

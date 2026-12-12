@@ -311,3 +311,31 @@ def test_one_failed_upload_does_not_stop_the_rest(env, monkeypatch):
     monkeypatch.setattr(bot, "_ingest_slack_file", ingest)
     dispatch(app, {**DM, "user": "UADMIN", "text": "", "files": [{"name": "bad.md"}, {"name": "good.md"}]})
     assert client.posts() == ["Something went wrong adding *bad.md*.", "Added good.md"]
+
+
+@pytest.mark.parametrize("text", ["hi", "Hii!!", "hey ultron", "Hello :wave:", "good morning bhai \U0001f44b", "namaste"])
+def test_greetings_get_a_hello_without_the_ai(env, text):
+    app, client, asked = env
+    dispatch(app, {**DM, "user": "U1", "text": text})
+    dispatch(app, {**DM, "user": "UADMIN", "text": text})
+    dispatch(app, {**MENTION, "user": "U1", "text": f"<@UBOT> {text}"})
+    assert client.posts() == [bot.HELP_USER] * 3 and asked == []
+
+
+@pytest.mark.parametrize("text", ["hi, what is the dog called?", "hey how do I do KYC", "high value payments"])
+def test_questions_that_start_with_hi_are_still_answered(text):
+    assert not bot.is_greeting(text)
+
+
+@pytest.mark.parametrize("text", ["okay", "Ok!", "okk", "k", "ok thanks", "Thank you so much ultron :pray:", "got it \U0001f44d", "theek hai bhai"])
+def test_okay_and_thanks_get_a_ready_reply_without_the_ai(env, text):
+    app, client, asked = env
+    dispatch(app, {**DM, "user": "U1", "text": text})
+    dispatch(app, {**DM, "user": "UADMIN", "text": text})
+    dispatch(app, {**MENTION, "user": "U1", "text": f"<@UBOT> {text}"})
+    assert len(client.posts()) == 3 and all(r in bot.ACK_REPLIES for r in client.posts()) and asked == []
+
+
+@pytest.mark.parametrize("text", ["ok so how do I do KYC?", "is it okay to edit an invoice?", "thanks, what about PG?", "done with KYC, what next?"])
+def test_questions_containing_okay_are_still_answered(text):
+    assert bot.small_talk_reply(text) is None
